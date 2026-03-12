@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: cazpian-mcp-proxy
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: SF_CLIENT_ID
+        sync: false
+      - key: SF_CLIENT_SECRET
+        sync: false
+      - key: SF_INSTANCE_URL
+        value: https://orgfarm-a2b3896fc3-dev-ed.develop.my.salesforce.com

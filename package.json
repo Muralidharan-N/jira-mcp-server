@@ -1,0 +1,15 @@
+{
+  "name": "cazpian-mcp-proxy",
+  "version": "1.0.0",
+  "description": "MCP JSON-RPC proxy for Salesforce and Jira",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.18.2"
+  }
+}
