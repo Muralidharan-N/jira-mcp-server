@@ -2,244 +2,509 @@ const express = require('express');
 const app = express();
 app.use(express.json());
 
-const PORT = process.env.PORT || 3005;
+const PORT = process.env.PORT || 3002;
 
-// --- Salesforce Config ---
-const SF_INSTANCE_URL = process.env.SF_INSTANCE_URL || 'https://orgfarm-a2b3896fc3-dev-ed.develop.my.salesforce.com';
-const SF_CLIENT_ID = process.env.SF_CLIENT_ID;
-const SF_CLIENT_SECRET = process.env.SF_CLIENT_SECRET;
+// --- Jira Config (all from env vars) ---
+const JIRA_BASE_URL = (process.env.JIRA_BASE_URL || '').replace(/\/$/, '');
+const JIRA_EMAIL = process.env.JIRA_EMAIL || '';
+const JIRA_API_TOKEN = process.env.JIRA_API_TOKEN || '';
 
-let sfAccessToken = process.env.SF_ACCESS_TOKEN || null;
-let sfTokenExpiry = 0;
+const authHeader = 'Basic ' + Buffer.from(`${JIRA_EMAIL}:${JIRA_API_TOKEN}`).toString('base64');
 
-async function getSfToken() {
-    if (sfAccessToken && Date.now() < sfTokenExpiry) {
-        return sfAccessToken;
-    }
-    if (!SF_CLIENT_ID || !SF_CLIENT_SECRET) {
-        if (sfAccessToken) return sfAccessToken;
-        throw new Error('Salesforce credentials not configured');
-    }
-    const params = new URLSearchParams({
-        grant_type: 'client_credentials',
-        client_id: SF_CLIENT_ID,
-        client_secret: SF_CLIENT_SECRET
-    });
-    const resp = await fetch(`${SF_INSTANCE_URL}/services/oauth2/token`, {
-        method: 'POST',
-        body: params
-    });
-    const data = await resp.json();
-    if (data.error) throw new Error(`SF Auth failed: ${data.error_description}`);
-    sfAccessToken = data.access_token;
-    sfTokenExpiry = Date.now() + 3500000; // ~58 min
-    return sfAccessToken;
-}
+// --- Jira API Helper ---
+async function jiraRequest(method, path, body) {
+    const url = `${JIRA_BASE_URL}${path}`;
+    const options = {
+        method,
+        headers: {
+            'Authorization': authHeader,
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+        },
+    };
+    if (body) options.body = JSON.stringify(body);
 
-async function sfQuery(soql) {
-    const token = await getSfToken();
-    const resp = await fetch(
-        `${SF_INSTANCE_URL}/services/data/v62.0/query?q=${encodeURIComponent(soql)}`,
-        { headers: { Authorization: `Bearer ${token}` } }
-    );
+    const resp = await fetch(url, options);
+    const text = await resp.text();
+    let data;
+    try { data = JSON.parse(text); } catch { data = text; }
+
     if (!resp.ok) {
-        const err = await resp.text();
-        throw new Error(`Salesforce API error (${resp.status}): ${err}`);
+        throw new Error(`Jira API error (${resp.status}): ${typeof data === 'object' ? JSON.stringify(data) : data}`);
     }
-    return resp.json();
+    return data;
 }
 
-async function sfDescribe(sobject) {
-    const token = await getSfToken();
-    const resp = await fetch(
-        `${SF_INSTANCE_URL}/services/data/v62.0/sobjects/${sobject}/describe`,
-        { headers: { Authorization: `Bearer ${token}` } }
-    );
-    if (!resp.ok) throw new Error(`Salesforce describe error: ${resp.status}`);
-    return resp.json();
+// ADF (Atlassian Document Format) to plain text
+function adfToText(adf) {
+    if (!adf) return '';
+    if (typeof adf === 'string') return adf;
+    if (!adf.content) return '';
+    return adf.content.map(block => {
+        if (block.type === 'paragraph' || block.type === 'heading') {
+            return (block.content || []).map(c => c.text || '').join('');
+        }
+        if (block.type === 'bulletList' || block.type === 'orderedList') {
+            return (block.content || []).map(li => {
+                return '  - ' + (li.content || []).map(p => (p.content || []).map(c => c.text || '').join('')).join('');
+            }).join('\n');
+        }
+        if (block.type === 'codeBlock') {
+            return '```\n' + (block.content || []).map(c => c.text || '').join('') + '\n```';
+        }
+        if (block.content) {
+            return (block.content || []).map(c => c.text || '').join('');
+        }
+        return '';
+    }).join('\n');
 }
 
-// --- Tool Definitions ---
+// Plain text to ADF
+function textToAdf(text) {
+    return {
+        type: 'doc',
+        version: 1,
+        content: text.split('\n').map(line => ({
+            type: 'paragraph',
+            content: line ? [{ type: 'text', text: line }] : []
+        }))
+    };
+}
+
+// --- Tool Definitions (14 tools) ---
 const TOOLS = [
     {
-        name: 'salesforce_query',
-        description: 'Execute a SOQL query against Salesforce. Use this to search, filter, and retrieve CRM data like Accounts, Contacts, Opportunities, Leads, and Cases. Example: SELECT Id, Name, Industry FROM Account WHERE Industry = \'Technology\' LIMIT 10',
+        name: 'jira_list_projects',
+        description: 'List all Jira projects accessible to the current user. Returns project key, name, type, and lead.',
         inputSchema: {
             type: 'object',
             properties: {
-                soql: {
-                    type: 'string',
-                    description: 'The SOQL query to execute. Standard Salesforce objects: Account, Contact, Opportunity, Lead, Case, Task, Event.'
-                }
+                maxResults: { type: 'integer', description: 'Max projects to return (default 50)', default: 50 },
             },
-            required: ['soql']
-        }
+        },
     },
     {
-        name: 'salesforce_list_accounts',
-        description: 'List Salesforce Account records. Optionally filter by name or industry.',
+        name: 'jira_search_issues',
+        description: 'Search Jira issues using JQL. Examples: "project = PROJ AND status = Open", "assignee = currentUser() AND sprint in openSprints()", "priority = High AND created >= -7d"',
         inputSchema: {
             type: 'object',
             properties: {
-                search: { type: 'string', description: 'Search term to filter account names (optional)' },
-                industry: { type: 'string', description: 'Filter by industry (optional)' },
-                limit: { type: 'integer', description: 'Max records to return (default 20)' }
-            }
-        }
-    },
-    {
-        name: 'salesforce_list_opportunities',
-        description: 'List Salesforce Opportunity records. Optionally filter by stage or minimum amount.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                stage: { type: 'string', description: 'Filter by StageName (e.g., Closed Won, Prospecting)' },
-                minAmount: { type: 'number', description: 'Minimum Amount filter' },
-                limit: { type: 'integer', description: 'Max records to return (default 20)' }
-            }
-        }
-    },
-    {
-        name: 'salesforce_list_contacts',
-        description: 'List Salesforce Contact records. Optionally filter by account name or email domain.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                accountName: { type: 'string', description: 'Filter contacts by Account name' },
-                search: { type: 'string', description: 'Search term for contact name' },
-                limit: { type: 'integer', description: 'Max records to return (default 20)' }
-            }
-        }
-    },
-    {
-        name: 'salesforce_describe_object',
-        description: 'Get the schema/fields of a Salesforce object. Useful to know what fields are available before querying.',
-        inputSchema: {
-            type: 'object',
-            properties: {
-                sobject: { type: 'string', description: 'Salesforce object API name (e.g., Account, Contact, Opportunity)' }
+                jql: { type: 'string', description: 'JQL query string' },
+                maxResults: { type: 'integer', description: 'Max results (default 20, max 100)', default: 20 },
+                fields: { type: 'string', description: 'Comma-separated fields (default: summary,status,assignee,priority,created,updated)' },
             },
-            required: ['sobject']
-        }
-    }
+            required: ['jql'],
+        },
+    },
+    {
+        name: 'jira_get_issue',
+        description: 'Get full details of a Jira issue by key (e.g. PROJ-123). Returns summary, description, status, assignee, priority, labels, comments, and subtasks.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                issueKey: { type: 'string', description: 'Issue key (e.g. "PROJ-123")' },
+            },
+            required: ['issueKey'],
+        },
+    },
+    {
+        name: 'jira_create_issue',
+        description: 'Create a new Jira issue. Supports Task, Bug, Story, Epic with description, priority, labels, and assignee.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                projectKey: { type: 'string', description: 'Project key (e.g. "PROJ")' },
+                summary: { type: 'string', description: 'Issue title' },
+                description: { type: 'string', description: 'Issue description (plain text)' },
+                issueType: { type: 'string', description: 'Issue type: Task, Bug, Story, Epic (default: Task)', default: 'Task' },
+                priority: { type: 'string', description: 'Priority: Highest, High, Medium, Low, Lowest', default: 'Medium' },
+                labels: { type: 'array', items: { type: 'string' }, description: 'Labels to add' },
+                assigneeAccountId: { type: 'string', description: 'Assignee account ID (use jira_find_users to get)' },
+            },
+            required: ['projectKey', 'summary'],
+        },
+    },
+    {
+        name: 'jira_update_issue',
+        description: 'Update an existing Jira issue. Can update summary, description, priority, labels, and assignee.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                issueKey: { type: 'string', description: 'Issue key (e.g. "PROJ-123")' },
+                summary: { type: 'string', description: 'New summary' },
+                description: { type: 'string', description: 'New description (plain text)' },
+                priority: { type: 'string', description: 'New priority' },
+                labels: { type: 'array', items: { type: 'string' }, description: 'Replace labels' },
+                assigneeAccountId: { type: 'string', description: 'New assignee account ID' },
+            },
+            required: ['issueKey'],
+        },
+    },
+    {
+        name: 'jira_add_comment',
+        description: 'Add a comment to a Jira issue.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                issueKey: { type: 'string', description: 'Issue key (e.g. "PROJ-123")' },
+                comment: { type: 'string', description: 'Comment text' },
+            },
+            required: ['issueKey', 'comment'],
+        },
+    },
+    {
+        name: 'jira_get_transitions',
+        description: 'Get available status transitions for a Jira issue. Use before transitioning to know valid target statuses.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                issueKey: { type: 'string', description: 'Issue key (e.g. "PROJ-123")' },
+            },
+            required: ['issueKey'],
+        },
+    },
+    {
+        name: 'jira_transition_issue',
+        description: 'Move a Jira issue to a new status (e.g. To Do -> In Progress -> Done). Use jira_get_transitions first.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                issueKey: { type: 'string', description: 'Issue key (e.g. "PROJ-123")' },
+                transitionId: { type: 'string', description: 'Transition ID (from jira_get_transitions)' },
+                comment: { type: 'string', description: 'Optional comment when transitioning' },
+            },
+            required: ['issueKey', 'transitionId'],
+        },
+    },
+    {
+        name: 'jira_assign_issue',
+        description: 'Assign or unassign a Jira issue. Use jira_find_users to get the accountId.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                issueKey: { type: 'string', description: 'Issue key (e.g. "PROJ-123")' },
+                accountId: { type: 'string', description: 'User accountId (empty to unassign)' },
+            },
+            required: ['issueKey'],
+        },
+    },
+    {
+        name: 'jira_find_users',
+        description: 'Search for Jira users by name or email. Returns accountId needed for assignment.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                query: { type: 'string', description: 'Search by display name or email' },
+                maxResults: { type: 'integer', description: 'Max results (default 10)', default: 10 },
+            },
+            required: ['query'],
+        },
+    },
+    {
+        name: 'jira_list_boards',
+        description: 'List all Jira boards (Scrum/Kanban). Use to find boardId for sprint operations.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                projectKey: { type: 'string', description: 'Filter by project key (optional)' },
+                maxResults: { type: 'integer', description: 'Max results (default 20)', default: 20 },
+            },
+        },
+    },
+    {
+        name: 'jira_list_sprints',
+        description: 'List sprints for a Jira board. Shows active, future, and optionally closed sprints.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                boardId: { type: 'integer', description: 'Board ID (use jira_list_boards to find)' },
+                state: { type: 'string', description: 'Filter: active, future, closed (default: active,future)', default: 'active,future' },
+                maxResults: { type: 'integer', description: 'Max results (default 20)', default: 20 },
+            },
+            required: ['boardId'],
+        },
+    },
+    {
+        name: 'jira_get_sprint_issues',
+        description: 'Get all issues in a specific sprint. Great for sprint reviews and standups.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                sprintId: { type: 'integer', description: 'Sprint ID (from jira_list_sprints)' },
+                maxResults: { type: 'integer', description: 'Max results (default 50)', default: 50 },
+            },
+            required: ['sprintId'],
+        },
+    },
+    {
+        name: 'jira_get_project_statuses',
+        description: 'Get all available statuses for a project. Useful to understand workflow.',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                projectKey: { type: 'string', description: 'Project key (e.g. "PROJ")' },
+            },
+            required: ['projectKey'],
+        },
+    },
 ];
 
 // --- Tool Handlers ---
-async function handleTool(name, args) {
-    switch (name) {
-        case 'salesforce_query': {
-            const result = await sfQuery(args.soql);
-            const records = result.records.map(r => {
-                const { attributes, ...fields } = r;
-                return fields;
-            });
-            return JSON.stringify({ totalSize: result.totalSize, records }, null, 2);
-        }
-        case 'salesforce_list_accounts': {
-            const limit = args.limit || 20;
-            let where = [];
-            if (args.search) where.push(`Name LIKE '%${args.search.replace(/'/g, "\\'")}%'`);
-            if (args.industry) where.push(`Industry = '${args.industry.replace(/'/g, "\\'")}'`);
-            const whereClause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
-            const soql = `SELECT Id, Name, Industry, Phone, Website, AnnualRevenue FROM Account${whereClause} ORDER BY Name LIMIT ${limit}`;
-            const result = await sfQuery(soql);
-            return JSON.stringify(result.records.map(r => { const { attributes, ...f } = r; return f; }), null, 2);
-        }
-        case 'salesforce_list_opportunities': {
-            const limit = args.limit || 20;
-            let where = [];
-            if (args.stage) where.push(`StageName = '${args.stage.replace(/'/g, "\\'")}'`);
-            if (args.minAmount) where.push(`Amount >= ${args.minAmount}`);
-            const whereClause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
-            const soql = `SELECT Id, Name, StageName, Amount, CloseDate, AccountId FROM Opportunity${whereClause} ORDER BY CloseDate DESC LIMIT ${limit}`;
-            const result = await sfQuery(soql);
-            return JSON.stringify(result.records.map(r => { const { attributes, ...f } = r; return f; }), null, 2);
-        }
-        case 'salesforce_list_contacts': {
-            const limit = args.limit || 20;
-            let where = [];
-            if (args.accountName) where.push(`Account.Name LIKE '%${args.accountName.replace(/'/g, "\\'")}%'`);
-            if (args.search) where.push(`Name LIKE '%${args.search.replace(/'/g, "\\'")}%'`);
-            const whereClause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : '';
-            const soql = `SELECT Id, Name, Email, Phone, Title, Account.Name FROM Contact${whereClause} ORDER BY Name LIMIT ${limit}`;
-            const result = await sfQuery(soql);
-            return JSON.stringify(result.records.map(r => { const { attributes, ...f } = r; return f; }), null, 2);
-        }
-        case 'salesforce_describe_object': {
-            const desc = await sfDescribe(args.sobject);
-            const fields = desc.fields.map(f => ({
-                name: f.name,
-                label: f.label,
-                type: f.type,
-                nillable: f.nillable
-            }));
-            return JSON.stringify({ name: desc.name, label: desc.label, fieldCount: fields.length, fields: fields.slice(0, 50) }, null, 2);
-        }
-        default:
-            throw new Error(`Unknown tool: ${name}`);
-    }
+async function handleJiraListProjects(args) {
+    const max = args.maxResults || 50;
+    const data = await jiraRequest('GET', `/rest/api/3/project/search?maxResults=${max}&orderBy=name`);
+    const projects = (data.values || []).map(p => ({
+        key: p.key, name: p.name, type: p.projectTypeKey,
+        lead: p.lead ? p.lead.displayName : 'N/A',
+    }));
+    return `Found ${projects.length} projects:\n\n` +
+        projects.map(p => `- **${p.key}** - ${p.name} (${p.type}, lead: ${p.lead})`).join('\n');
 }
+
+async function handleJiraSearchIssues(args) {
+    const max = Math.min(args.maxResults || 20, 100);
+    const fields = args.fields
+        ? args.fields.split(',').map(f => f.trim())
+        : ['summary', 'status', 'assignee', 'priority', 'created', 'updated', 'issuetype'];
+    const data = await jiraRequest('POST', '/rest/api/3/search/jql', { jql: args.jql, maxResults: max, fields });
+    const issues = (data.issues || []).map(i => {
+        const f = i.fields;
+        return {
+            key: i.key, type: f.issuetype ? f.issuetype.name : '',
+            summary: f.summary, status: f.status ? f.status.name : 'Unknown',
+            priority: f.priority ? f.priority.name : 'None',
+            assignee: f.assignee ? f.assignee.displayName : 'Unassigned',
+            updated: f.updated ? f.updated.substring(0, 10) : '',
+        };
+    });
+    if (issues.length === 0) return 'No issues found for the given JQL query.';
+    return `Found ${data.total} issues (showing ${issues.length}):\n\n` +
+        issues.map(i => `- **${i.key}** [${i.type}] ${i.summary}\n  Status: ${i.status} | Priority: ${i.priority} | Assignee: ${i.assignee} | Updated: ${i.updated}`).join('\n\n');
+}
+
+async function handleJiraGetIssue(args) {
+    const data = await jiraRequest('GET',
+        `/rest/api/3/issue/${args.issueKey}?fields=summary,description,status,assignee,reporter,priority,labels,created,updated,comment,subtasks,issuetype,parent`
+    );
+    const f = data.fields;
+    const description = adfToText(f.description) || 'No description';
+    const comments = (f.comment && f.comment.comments) || [];
+    const recentComments = comments.slice(-5).map(c => {
+        const body = adfToText(c.body);
+        const author = c.author ? c.author.displayName : 'Unknown';
+        const date = c.created ? c.created.substring(0, 10) : '';
+        return `  -- ${author} (${date}): ${body}`;
+    });
+    const subtasks = (f.subtasks || []).map(s =>
+        `  - ${s.key}: ${s.fields.summary} [${s.fields.status.name}]`
+    );
+    const lines = [
+        `**${data.key}**: ${f.summary}`,
+        `Type: ${f.issuetype ? f.issuetype.name : 'Unknown'}`,
+        `Status: ${f.status ? f.status.name : 'Unknown'}`,
+        `Priority: ${f.priority ? f.priority.name : 'None'}`,
+        `Assignee: ${f.assignee ? f.assignee.displayName : 'Unassigned'}`,
+        `Reporter: ${f.reporter ? f.reporter.displayName : 'Unknown'}`,
+        `Labels: ${(f.labels || []).join(', ') || 'None'}`,
+        f.parent ? `Parent: ${f.parent.key} - ${f.parent.fields.summary}` : null,
+        `Created: ${f.created ? f.created.substring(0, 10) : ''}`,
+        `Updated: ${f.updated ? f.updated.substring(0, 10) : ''}`,
+        `\nDescription:\n${description}`,
+        subtasks.length > 0 ? `\nSubtasks (${subtasks.length}):\n${subtasks.join('\n')}` : null,
+        recentComments.length > 0 ? `\nRecent Comments (${recentComments.length}):\n${recentComments.join('\n')}` : '\nNo comments.',
+    ];
+    return lines.filter(Boolean).join('\n');
+}
+
+async function handleJiraCreateIssue(args) {
+    const body = {
+        fields: {
+            project: { key: args.projectKey },
+            summary: args.summary,
+            issuetype: { name: args.issueType || 'Task' },
+        },
+    };
+    if (args.description) body.fields.description = textToAdf(args.description);
+    if (args.priority) body.fields.priority = { name: args.priority };
+    if (args.labels) body.fields.labels = args.labels;
+    if (args.assigneeAccountId) body.fields.assignee = { accountId: args.assigneeAccountId };
+    const data = await jiraRequest('POST', '/rest/api/3/issue', body);
+    return `Issue created: **${data.key}**\nURL: ${JIRA_BASE_URL}/browse/${data.key}`;
+}
+
+async function handleJiraUpdateIssue(args) {
+    const fields = {};
+    if (args.summary) fields.summary = args.summary;
+    if (args.description) fields.description = textToAdf(args.description);
+    if (args.priority) fields.priority = { name: args.priority };
+    if (args.labels) fields.labels = args.labels;
+    if (args.assigneeAccountId !== undefined) fields.assignee = { accountId: args.assigneeAccountId || null };
+    await jiraRequest('PUT', `/rest/api/3/issue/${args.issueKey}`, { fields });
+    return `Issue **${args.issueKey}** updated successfully.`;
+}
+
+async function handleJiraAddComment(args) {
+    await jiraRequest('POST', `/rest/api/3/issue/${args.issueKey}/comment`, { body: textToAdf(args.comment) });
+    return `Comment added to **${args.issueKey}** successfully.`;
+}
+
+async function handleJiraGetTransitions(args) {
+    const data = await jiraRequest('GET', `/rest/api/3/issue/${args.issueKey}/transitions`);
+    const transitions = (data.transitions || []).map(t => ({ id: t.id, name: t.name, to: t.to ? t.to.name : 'Unknown' }));
+    if (transitions.length === 0) return `No transitions available for **${args.issueKey}**.`;
+    return `Available transitions for **${args.issueKey}**:\n\n` +
+        transitions.map(t => `- ID: **${t.id}** -- "${t.name}" -> ${t.to}`).join('\n');
+}
+
+async function handleJiraTransitionIssue(args) {
+    const body = { transition: { id: args.transitionId } };
+    if (args.comment) {
+        body.update = { comment: [{ add: { body: textToAdf(args.comment) } }] };
+    }
+    await jiraRequest('POST', `/rest/api/3/issue/${args.issueKey}/transitions`, body);
+    return `Issue **${args.issueKey}** transitioned successfully.`;
+}
+
+async function handleJiraAssignIssue(args) {
+    const accountId = args.accountId || null;
+    await jiraRequest('PUT', `/rest/api/3/issue/${args.issueKey}/assignee`, { accountId });
+    return accountId ? `Issue **${args.issueKey}** assigned successfully.` : `Issue **${args.issueKey}** unassigned.`;
+}
+
+async function handleJiraFindUsers(args) {
+    const max = args.maxResults || 10;
+    const data = await jiraRequest('GET', `/rest/api/3/user/search?query=${encodeURIComponent(args.query)}&maxResults=${max}`);
+    if (!data || data.length === 0) return `No users found for "${args.query}".`;
+    return `Found ${data.length} users:\n\n` +
+        data.map(u => `- **${u.displayName}** (${u.emailAddress || 'no email'}) -- accountId: ${u.accountId}`).join('\n');
+}
+
+async function handleJiraListBoards(args) {
+    const max = args.maxResults || 20;
+    let url = `/rest/agile/1.0/board?maxResults=${max}`;
+    if (args.projectKey) url += `&projectKeyOrId=${args.projectKey}`;
+    const data = await jiraRequest('GET', url);
+    const boards = (data.values || []).map(b => ({
+        id: b.id, name: b.name, type: b.type,
+        projectKey: b.location ? b.location.projectKey : 'N/A',
+    }));
+    if (boards.length === 0) return 'No boards found.';
+    return `Found ${boards.length} boards:\n\n` +
+        boards.map(b => `- **ID: ${b.id}** -- ${b.name} (${b.type}, project: ${b.projectKey})`).join('\n');
+}
+
+async function handleJiraListSprints(args) {
+    const max = args.maxResults || 20;
+    const state = args.state || 'active,future';
+    const data = await jiraRequest('GET', `/rest/agile/1.0/board/${args.boardId}/sprint?state=${state}&maxResults=${max}`);
+    const sprints = (data.values || []).map(s => ({
+        id: s.id, name: s.name, state: s.state,
+        startDate: s.startDate ? s.startDate.substring(0, 10) : 'N/A',
+        endDate: s.endDate ? s.endDate.substring(0, 10) : 'N/A',
+        goal: s.goal || '',
+    }));
+    if (sprints.length === 0) return `No sprints found for board ${args.boardId}.`;
+    return `Found ${sprints.length} sprints:\n\n` +
+        sprints.map(s => `- **ID: ${s.id}** -- ${s.name} [${s.state}]\n  ${s.startDate} -> ${s.endDate}${s.goal ? '\n  Goal: ' + s.goal : ''}`).join('\n\n');
+}
+
+async function handleJiraGetSprintIssues(args) {
+    const max = args.maxResults || 50;
+    const data = await jiraRequest('GET', `/rest/agile/1.0/sprint/${args.sprintId}/issue?maxResults=${max}&fields=summary,status,assignee,priority,issuetype`);
+    const issues = (data.issues || []).map(i => {
+        const f = i.fields;
+        return {
+            key: i.key, type: f.issuetype ? f.issuetype.name : '',
+            summary: f.summary, status: f.status ? f.status.name : 'Unknown',
+            assignee: f.assignee ? f.assignee.displayName : 'Unassigned',
+            priority: f.priority ? f.priority.name : 'None',
+        };
+    });
+    if (issues.length === 0) return `No issues found in sprint ${args.sprintId}.`;
+    const grouped = {};
+    issues.forEach(i => { if (!grouped[i.status]) grouped[i.status] = []; grouped[i.status].push(i); });
+    let output = `Sprint issues (${issues.length} total):\n`;
+    for (const [status, items] of Object.entries(grouped)) {
+        output += `\n**${status}** (${items.length}):\n`;
+        output += items.map(i => `  - ${i.key} [${i.type}] ${i.summary} -- ${i.assignee}`).join('\n');
+        output += '\n';
+    }
+    return output;
+}
+
+async function handleJiraGetProjectStatuses(args) {
+    const data = await jiraRequest('GET', `/rest/api/3/project/${args.projectKey}/statuses`);
+    if (!data || data.length === 0) return `No statuses found for project ${args.projectKey}.`;
+    let output = `Statuses for project **${args.projectKey}**:\n`;
+    data.forEach(issueType => {
+        output += `\n**${issueType.name}**:\n`;
+        output += (issueType.statuses || []).map(s => `  - ${s.name} (${s.statusCategory.name})`).join('\n');
+        output += '\n';
+    });
+    return output;
+}
+
+// --- Tool Handler Map ---
+const TOOL_HANDLERS = {
+    jira_list_projects: handleJiraListProjects,
+    jira_search_issues: handleJiraSearchIssues,
+    jira_get_issue: handleJiraGetIssue,
+    jira_create_issue: handleJiraCreateIssue,
+    jira_update_issue: handleJiraUpdateIssue,
+    jira_add_comment: handleJiraAddComment,
+    jira_get_transitions: handleJiraGetTransitions,
+    jira_transition_issue: handleJiraTransitionIssue,
+    jira_assign_issue: handleJiraAssignIssue,
+    jira_find_users: handleJiraFindUsers,
+    jira_list_boards: handleJiraListBoards,
+    jira_list_sprints: handleJiraListSprints,
+    jira_get_sprint_issues: handleJiraGetSprintIssues,
+    jira_get_project_statuses: handleJiraGetProjectStatuses,
+};
 
 // --- MCP JSON-RPC Endpoint ---
 app.post('/', async (req, res) => {
     const { jsonrpc, id, method, params } = req.body;
-
     if (jsonrpc !== '2.0') {
         return res.json({ jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC version' } });
     }
-
     try {
-        if (method === 'tools/list') {
+        if (method === 'initialize') {
             return res.json({
-                jsonrpc: '2.0',
-                id,
-                result: { tools: TOOLS }
+                jsonrpc: '2.0', id,
+                result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'jira-mcp-server', version: '2.0.0' } }
             });
         }
-
+        if (method === 'tools/list') {
+            return res.json({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
+        }
         if (method === 'tools/call') {
-            const toolName = params?.name;
-            const toolArgs = params?.arguments || {};
-
-            if (!toolName) {
-                return res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Missing tool name' } });
-            }
-
-            const tool = TOOLS.find(t => t.name === toolName);
-            if (!tool) {
+            const toolName = params && params.name;
+            const toolArgs = (params && params.arguments) || {};
+            const handler = TOOL_HANDLERS[toolName];
+            if (!handler) {
                 return res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${toolName}` } });
             }
-
-            const resultText = await handleTool(toolName, toolArgs);
-            return res.json({
-                jsonrpc: '2.0',
-                id,
-                result: {
-                    content: [{ type: 'text', text: resultText }],
-                    isError: false
-                }
-            });
+            console.log(`[MCP] Executing: ${toolName}`, JSON.stringify(toolArgs).substring(0, 200));
+            const resultText = await handler(toolArgs);
+            console.log(`[MCP] Done: ${toolName} (${resultText.length} chars)`);
+            return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: resultText }], isError: false } });
         }
-
         return res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
-
     } catch (err) {
-        console.error(`Error handling ${method}:`, err.message);
-        return res.json({
-            jsonrpc: '2.0',
-            id,
-            result: {
-                content: [{ type: 'text', text: `Error: ${err.message}` }],
-                isError: true
-            }
-        });
+        console.error(`[MCP] Error in ${method}:`, err.message);
+        return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true } });
     }
 });
 
 // Health check
-app.get('/health', (req, res) => res.json({ status: 'ok', tools: TOOLS.length }));
+app.get('/health', (req, res) => res.json({ status: 'ok', server: 'jira-mcp-server', version: '2.0.0', tools: TOOLS.length }));
+app.get('/', (req, res) => res.json({ status: 'ok', server: 'jira-mcp-server', version: '2.0.0', tools: TOOLS.length }));
 
 app.listen(PORT, () => {
-    console.log(`Cazpian MCP Proxy running on port ${PORT}`);
-    console.log(`Tools: ${TOOLS.map(t => t.name).join(', ')}`);
+    console.log(`\n  Jira MCP Server v2.0.0`);
+    console.log(`  Port: ${PORT}`);
+    console.log(`  Jira: ${JIRA_BASE_URL}`);
+    console.log(`  Tools: ${TOOLS.length}`);
+    console.log(`  ${TOOLS.map(t => t.name).join(', ')}\n`);
 });
